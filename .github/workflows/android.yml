@@ -1,0 +1,52 @@
+name: APK de Android
+on:
+  workflow_dispatch:
+    inputs:
+      sin_norse:
+        description: Compilar sin la fuente Norse (solo prueba)
+        type: boolean
+        default: false
+permissions:
+  contents: write
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Preparar el proyecto
+        run: |
+          if [ -f fvck.zip ]; then unzip -o fvck.zip 'mobile/*'; fi
+          mkdir -p mobile/assets/fonts
+          for f in Norse.otf Norse.ttf; do
+            if [ -f "$f" ]; then cp "$f" mobile/assets/fonts/; fi
+          done
+          if ! ls mobile/assets/fonts/Norse.?tf >/dev/null 2>&1 && [ "${{ inputs.sin_norse }}" != "true" ]; then
+            echo "::error::Falta Norse.otf o Norse.ttf en el repositorio"; exit 1
+          fi
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - name: Instalar dependencias
+        working-directory: mobile
+        run: |
+          npm install
+          mv app.config.js /tmp/app.config.js
+          npx expo install react react-native expo-audio expo-font expo-document-picker \
+            expo-constants expo-status-bar expo-splash-screen \
+            react-native-safe-area-context @react-native-community/slider
+          rm -f app.json
+          mv /tmp/app.config.js app.config.js
+          npm test
+      - name: Compilar APK
+        working-directory: mobile
+        run: |
+          npx expo prebuild --platform android --no-install
+          cd android && ./gradlew assembleRelease -PreactNativeArchitectures=arm64-v8a
+      - name: Publicar para descargar
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp mobile/android/app/build/outputs/apk/release/app-release.apk FVCK.apk
+          gh release create "apk-$GITHUB_RUN_NUMBER" FVCK.apk --title "FVCK prueba $GITHUB_RUN_NUMBER" --notes "APK de prueba"
