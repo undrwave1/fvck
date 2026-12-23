@@ -1,12 +1,12 @@
-name: APK de FVCK (con 0.3.0)
+name: APK de FVCK (con 0.4.0)
 on:
   workflow_dispatch:
     inputs:
       version:
         description: Versión a compilar
         type: choice
-        options: ['0.3.0', '0.2.2', '0.2.1', '0.2', '0.1']
-        default: '0.3.0'
+        options: ['0.4.0', '0.3.0', '0.2.2', '0.2.1', '0.2', '0.1']
+        default: '0.4.0'
       sin_norse:
         description: Compilar sin la fuente Norse (solo prueba)
         type: boolean
@@ -26,7 +26,8 @@ jobs:
             0.2) zip=fvck-0.2.zip ;;
             0.2.1) zip=fvck-0.2.1.zip ;;
             0.2.2) zip=fvck-0.2.2.zip ;;
-            *) zip=fvck-0.3.0.zip ;;
+            0.3.0) zip=fvck-0.3.0.zip ;;
+            *) zip=fvck-0.4.0.zip ;;
           esac
           if [ ! -f "$zip" ]; then echo "::error::Falta $zip en el repositorio"; exit 1; fi
           rm -rf mobile
