@@ -65,7 +65,21 @@ jobs:
       - name: Lectura interna de audio (sin micrófono)
         if: inputs.pulse_sin_microfono
         working-directory: mobile
-        run: node patches/apply.js
+        run: |
+          node patches/apply.js
+          # expo-audio tiene que compilarse desde el código modificado, no desde el binario de npm.
+          cli=$(node -p "require.resolve('expo-modules-autolinking/package.json', { paths: [require.resolve('expo/package.json')] })")
+          node "$(dirname "$cli")/bin/expo-modules-autolinking.js" resolve -p android --json > /tmp/autolinking.json
+          node -e '
+            const c = require("/tmp/autolinking.json");
+            const names = c.modules.flatMap((m) => m.projects || []).map((p) => p.name);
+            const forced = c.configuration?.buildFromSource || [];
+            if (!names.includes("expo-audio") || !forced.includes("expo-audio")) {
+              console.error("::error::expo-audio no se compilaría desde el código. Forzados: " + forced + ". Proyectos: " + names);
+              process.exit(1);
+            }
+            console.log("expo-audio se compila desde el código");
+          '
       - name: Guardar versiones usadas
         uses: actions/upload-artifact@v4
         with:
@@ -106,11 +120,28 @@ jobs:
           fi
           if [ "${{ inputs.pulse_sin_microfono }}" = "true" ]; then
             if grep -q "RECORD_AUDIO" perms.txt; then echo "::error::El APK sigue pidiendo el micrófono"; exit 1; fi
-            unzip -p "$apk" 'classes*.dex' | grep -a -c FvckAudioTap > /dev/null \
-              || { echo "::error::El APK no incluye la lectura interna de audio"; exit 1; }
+            # No alcanza con que la clase exista: el reproductor tiene que crearla y encenderla.
+            "$tools/dexdump" -d "$apk" | grep -E "Fvck(AudioTap|RenderersFactory);" > tap.txt || true
+            grep -q "Class descriptor.*FvckAudioTap;" tap.txt \
+              || { echo "::error::El APK no incluye la clase de lectura de audio (expo-audio no salió del código modificado)"; exit 1; }
+            grep -q "new-instance.*FvckRenderersFactory;" tap.txt \
+              || { echo "::error::El reproductor no usa la salida de audio de FVCK"; exit 1; }
+            grep -q "invoke-.*FvckAudioTap;\.start:" tap.txt \
+              || { echo "::error::Nada enciende la lectura de audio"; exit 1; }
+            echo "Lectura interna de audio: presente y conectada al reproductor"
           fi
           "$tools/apksigner" verify --print-certs "$apk" | grep -i sha-256
           cp "$apk" FVCK-Dev.apk
+      - name: Guardar datos para diagnosticar
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: diagnostico
+          if-no-files-found: ignore
+          path: |
+            tap.txt
+            /tmp/autolinking.json
+            mobile/android/app/build/outputs/mapping/release/mapping.txt
       - name: Publicar para descargar
         env:
           GH_TOKEN: ${{ github.token }}
