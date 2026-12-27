@@ -1,12 +1,15 @@
-name: APK de FVCK (con 0.4.0)
+name: FVCK Dev (0.5.0)
 on:
   workflow_dispatch:
     inputs:
-      version:
-        description: Versión a compilar
-        type: choice
-        options: ['0.4.0', '0.3.0', '0.2.2', '0.2.1', '0.2', '0.1']
-        default: '0.4.0'
+      sin_cuentas:
+        description: Compilar sin cuentas (sin Supabase)
+        type: boolean
+        default: false
+      pulse_sin_microfono:
+        description: PULSE y Visuals sin permiso de micrófono (desmarcar solo si falla)
+        type: boolean
+        default: true
       sin_norse:
         description: Compilar sin la fuente Norse (solo prueba)
         type: boolean
@@ -16,19 +19,21 @@ permissions:
 jobs:
   apk:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-      - name: Preparar el proyecto
+      - name: Comprobar la configuración de cuentas
+        if: ${{ !inputs.sin_cuentas }}
+        env:
+          URL: ${{ vars.FVCK_SUPABASE_URL }}
+          KEY: ${{ vars.FVCK_SUPABASE_ANON_KEY }}
         run: |
-          case "${{ inputs.version }}" in
-            0.1) zip=fvck.zip ;;
-            0.2) zip=fvck-0.2.zip ;;
-            0.2.1) zip=fvck-0.2.1.zip ;;
-            0.2.2) zip=fvck-0.2.2.zip ;;
-            0.3.0) zip=fvck-0.3.0.zip ;;
-            *) zip=fvck-0.4.0.zip ;;
-          esac
+          if [ -z "$URL" ] || [ -z "$KEY" ]; then
+            echo "::error::Faltan las variables FVCK_SUPABASE_URL y FVCK_SUPABASE_ANON_KEY (ver SUPABASE.md), o marcá sin_cuentas"; exit 1
+          fi
+      - name: Preparar el proyecto (siempre como FVCK Dev)
+        run: |
+          zip=fvck-0.5.0-final.zip
           if [ ! -f "$zip" ]; then echo "::error::Falta $zip en el repositorio"; exit 1; fi
           rm -rf mobile
           unzip -o "$zip" 'mobile/*'
@@ -47,25 +52,68 @@ jobs:
       - name: Instalar dependencias
         working-directory: mobile
         run: |
-          npm install
-          mv app.config.js /tmp/app.config.js
-          deps="react react-native expo-audio expo-font expo-document-picker expo-constants expo-status-bar expo-splash-screen react-native-safe-area-context @react-native-community/slider"
-          if [ -f deps.txt ]; then deps=$(cat deps.txt); fi
-          npx expo install $deps
-          rm -f app.json
-          mv /tmp/app.config.js app.config.js
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install
+            mv app.config.js /tmp/app.config.js
+            npx expo install $(cat deps.txt)
+            rm -f app.json
+            mv /tmp/app.config.js app.config.js
+          fi
           npm test
+      - name: Lectura interna de audio (sin micrófono)
+        if: inputs.pulse_sin_microfono
+        working-directory: mobile
+        run: node patches/apply.js
+      - name: Guardar versiones usadas
+        uses: actions/upload-artifact@v4
+        with:
+          name: versiones
+          path: |
+            mobile/package.json
+            mobile/package-lock.json
       - name: Compilar APK
         working-directory: mobile
         env:
           FVCK_API_URL: ${{ vars.FVCK_API_URL }}
+          FVCK_SUPABASE_URL: ${{ !inputs.sin_cuentas && vars.FVCK_SUPABASE_URL || '' }}
+          FVCK_SUPABASE_ANON_KEY: ${{ !inputs.sin_cuentas && vars.FVCK_SUPABASE_ANON_KEY || '' }}
         run: |
-          # Número creciente por fecha: permite instalar cualquier versión recompilada encima de otra.
-          GITHUB_RUN_NUMBER=$(( $(date +%s) / 60 )) npx expo prebuild --platform android --no-install
-          cd android && ./gradlew assembleRelease -PreactNativeArchitectures=arm64-v8a
+          # Número creciente por fecha, validado por app.config.js
+          export FVCK_VERSION_CODE=$(( $(date +%s) / 60 ))
+          echo "VC=$FVCK_VERSION_CODE" >> "$GITHUB_ENV"
+          GITHUB_RUN_NUMBER=$FVCK_VERSION_CODE npx expo prebuild --platform android --no-install
+          cd android && ./gradlew assembleRelease -PreactNativeArchitectures=armeabi-v7a,arm64-v8a
+      - name: Verificar el APK
+        run: |
+          apk=mobile/android/app/build/outputs/apk/release/app-release.apk
+          tools=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          "$tools/aapt" dump badging "$apk" > badging.txt
+          grep -q "package: name='app.fvck.music.dev' versionCode='$VC'" badging.txt \
+            || { head -3 badging.txt; echo "::error::Identificador o versionCode incorrecto"; exit 1; }
+          grep -Eq "^(minSdkVersion|sdkVersion):'24'" badging.txt || echo "::warning::El mínimo de Android no es API 24: $(grep -i sdkversion badging.txt | tr '\n' ' ')"
+          # Toda librería nativa de 64 bits tiene que existir también en 32 bits.
+          for abi in arm64-v8a armeabi-v7a; do
+            unzip -Z1 "$apk" "lib/$abi/*" | sed 's|.*/||' | sort > "$abi.txt"
+          done
+          missing=$(comm -23 arm64-v8a.txt armeabi-v7a.txt)
+          if [ -n "$missing" ]; then echo "::error::Sin versión de 32 bits: $missing"; exit 1; fi
+          "$tools/aapt" dump permissions "$apk" > perms.txt
+          cat perms.txt
+          if grep -q "WRITE_EXTERNAL_STORAGE\|MANAGE_EXTERNAL_STORAGE" perms.txt; then
+            echo "::error::FVCK Dev no debe poder escribir en el almacenamiento compartido"; exit 1
+          fi
+          if [ "${{ inputs.pulse_sin_microfono }}" = "true" ]; then
+            if grep -q "RECORD_AUDIO" perms.txt; then echo "::error::El APK sigue pidiendo el micrófono"; exit 1; fi
+            unzip -p "$apk" 'classes*.dex' | grep -a -c FvckAudioTap > /dev/null \
+              || { echo "::error::El APK no incluye la lectura interna de audio"; exit 1; }
+          fi
+          "$tools/apksigner" verify --print-certs "$apk" | grep -i sha-256
+          cp "$apk" FVCK-Dev.apk
       - name: Publicar para descargar
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          cp mobile/android/app/build/outputs/apk/release/app-release.apk FVCK.apk
-          gh release create "fvck-$(date +%s)" FVCK.apk --title "FVCK ${{ inputs.version }}" --notes "APK de prueba"
+          gh release create "fvck-dev-$(date +%s)" FVCK-Dev.apk --prerelease \
+            --title "FVCK Dev 0.5.0" --notes "APK de desarrollo. No reemplaza a FVCK."
